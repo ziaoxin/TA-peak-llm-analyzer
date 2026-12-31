@@ -59,7 +59,7 @@ inputs stanza(target_index)
 
 由此得到三个必须在需求里解决的现状：
 
-1. **来源不可配置。** `source_index` 取自 `get_output_index()`（`base_modinput.py` L441-L447，读的是 stanza 的 `index` 参数），但 `get_scheme` 只声明了 `name` 和 `target_index`（`bin/peak_hunter_task.py` L41-L52），未声明 `index`。实际效果是 `get_output_index()` 返回空、恒回落 `main`，用户无法在 UI 上指定狩猎来源索引。
+1. **来源"看起来能配，实际被忽略"。** `source_index` 取自 `get_output_index()`（`base_modinput.py` L441-L447，读的是 stanza 的 `index` 参数）。UI 上确实有 "Source Index" 字段并绑定 `index`（`globalConfig.json` L206-L215），REST 模型也持久化它（`TA_peak_llm_analyzer_rh_peak_hunter_task.py` L26-L35），但 `get_scheme` 只声明了 `name` 和 `target_index`（`bin/peak_hunter_task.py` L41-L56），未声明 `index`。splunkd 只把 scheme 声明的参数传给脚本，因此 `get_output_index()` 恒为空、静默回落 `main`——用户配了也不生效，且无任何提示。
 2. **样本不是"稀有日志"。** 函数名叫 `fetch_rare_logs`，实际查询是不排序的 `head 5`，即最近 5 条原始日志，且无时间窗、无异常度筛选。
 3. **来源信息不入战报。** `source_index`、抽样条数、是否截断、时间窗都只存在于运行时内存与日志里，没有任何一条战报事件记录它们。战报读出来无法回答"这份结论基于哪个索引、哪段时间、多少条样本"。
 
@@ -104,17 +104,18 @@ inputs stanza(target_index)
 ### R1【P0】狩猎来源可配置，并把来源信息写进战报
 
 - **目标**：用户能在输入配置里指定狩猎来源索引；每条战报自带"数据来源"元数据，脱离代码即可回答"基于什么数据得出"。
+- **实施口径（已定）**：复用现有 `index`（UI 标签 "Source Index"），不新增 `source_index` 参数，避免重编译前端；`get_scheme` 仅补声明。该文件为 AOB 生成产物，已批准手改并在 `default/addon_builder.conf` 记录 `builder_build = 1`。
 - **涉及范围**：
-  - `bin/peak_hunter_task.py` L41-L52：`get_scheme` 增加 `source_index` 参数（或在确认后改为原生 `index` 参数），默认值 `main`，`required_on_create=False`。**该文件为 AOB 生成产物，需按 AOB 项目重导出或经确认后手改并记录 build 号。**
-  - `bin/input_module_peak_hunter_task.py` L179-L182：读取方式由 `get_output_index()` 改为显式参数读取，保留 `main` 回落。
-  - `bin/input_module_peak_hunter_task.py` L190-L211、L242-L246、L265-L269：三阶段事件统一补充 `source_index`、`source_origin`（`configured`/`default`）、`sample_log_count`、`sample_window`（如 `-24h`）、`context_truncated`（布尔）。
-  - `README/inputs.conf.spec` 与 `default/data/ui/views/inputs.xml` 同步说明。
+  - `bin/peak_hunter_task.py` L53-L56：`get_scheme` 增加 `smi.Argument("index", title="Source Index", ...)`，`required_on_create=False`。
+  - `bin/input_module_peak_hunter_task.py` L190-L195：来源解析改为"只取一次 getter + 区分 configured/default"，未配置时打 `WARNING`。
+  - `bin/input_module_peak_hunter_task.py` L53-L70、L205-L218、L233/L269/L292、L313-L314：三阶段事件与错误事件统一补充 `source_index`、`source_origin`、`sample_log_count`、`sample_window`、`context_truncated`。
+  - `README/inputs.conf.spec`、`default/addon_builder.conf` 同步说明与留痕。
 - **验收标准**：
-  1. 输入页可见"Source Index"字段；填 `aws_cloudtrail` 后，同轮 `PEAK_Plan` 事件中 `source_index=aws_cloudtrail`、`source_origin=configured`。
+  1. 在输入页把 Source Index 设为 `aws_cloudtrail` 并保存后，同轮 `PEAK_Plan` 事件中 `source_index=aws_cloudtrail`、`source_origin=configured`。
   2. 生成的两轮 SPL 均以 `search index=aws_cloudtrail` 开头（可用 `PEAK_Evidence` 中记录的实际 SPL 验证，见 R3）。
-  3. 不填该字段时回落 `main`，且 `source_origin=default`，日志中有明确提示。
-  4. 源日志超过 6000 字符被截断时，`context_truncated=true` 可被检索到。
-- **依赖**：AOB 生成文件的改动边界需拍板（见第四节 Q1）。
+  3. 不填该字段时回落 `main`，`source_origin=default`，且日志中有 WARNING 提示。
+  4. 源日志超过 6000 字符被截断时，`context_truncated=true` 可被检索到；`sample_log_count` 为截断前命中条数。
+- **已实现状态**：代码已合入工作区（4 文件），桩化冒烟覆盖 4 条路径（正常+截断、回落默认、LLM 异常、无源日志）全部通过；待真机 Splunk 验收。
 
 ### R2【P0】Dashboard 索引参数化与空态提示
 
@@ -181,6 +182,7 @@ inputs stanza(target_index)
 | LLM 凭证与预算 | 各阶段 `max_tokens` 分别 1500 / 800（L200、L256），R4 的阈值与单价依赖业务给出预算口径 |
 | 索引权限 | `target_index` 需可写且已创建；缺失时当前会落到 `PEAK_Error` 或二次失败（L294-L295），R2 需前置检查 |
 | 字段契约 | `sourcetype="_json"` 依赖系统内置定义，R2 需明确是随包提供 `props.conf` 还是接受内置 |
-| AOB 生成文件 | `peak_hunter_task.py` 标注"不得手改"，但 R1 必须在 `get_scheme` 加参数 |
+| AOB 生成文件 | `peak_hunter_task.py` 标注"不得手改"；R1 已获准手改，`builder_build` 由 0 升为 1 并在 `default/addon_builder.conf` 留痕，AOB 重导出后需重新应用该补丁 |
+| **Target Index 默认值不一致（R2 前置问题）** | UI 的 "Target Index" `defaultValue` 为 `main`（`globalConfig.json` L223-L226），REST 模型默认 `peaklog`，代码回落 `peaklog`，Dashboard 又硬编码 `index=peaklog`。用户按 UI 默认保存时战报会写进 `main`、Dashboard 全空。R2 需把三方默认值统一，否则"索引参数化"验收不成立 |
 
-**Q1（需拍板，决定 R1 的排期）**：`bin/peak_hunter_task.py` 是 AOB 生成文件，R1 需要在其 `get_scheme` 中新增 `source_index` 参数——是走 AOB 项目修改后重新导出，还是允许手改并同步记录 `builder_build`？两种路径的实现位置与验收方式不同，需先定这一条。
+**Q1（已决）**：`bin/peak_hunter_task.py` 属 AOB 生成文件，团队已确认允许手改并记录 `builder_build`。实现上复用既有 `index` 参数（UI 标签 Source Index），未新增 `source_index`，`builder_build` 已由 0 置为 1 并附注释留痕。风险：用 Add-on Builder 重新构建回写时会覆盖该声明，需重新打补丁。

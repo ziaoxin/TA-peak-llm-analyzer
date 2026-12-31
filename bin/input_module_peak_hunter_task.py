@@ -53,14 +53,21 @@ def fetch_rare_logs(helper, service, source_index):
         
         raw_logs = [item.get("_raw", "") for item in results_data if "_raw" in item]
         payload = "\n".join(raw_logs)
+        context_truncated = False
 
         # Context Distillation (Payload Truncation)
         MAX_CHARS = 6000 
         if len(payload) > MAX_CHARS:
             helper.log_info(f"Payload too large ({len(payload)} chars). Truncating to {MAX_CHARS}...")
             payload = payload[:MAX_CHARS] + "\n\n...[TRUNCATED DUE TO CONTEXT LIMITS. ANALYZE AVAILABLE DATA ONLY.]..."
-            
-        return payload
+            context_truncated = True
+
+        return {
+            "payload": payload,
+            "sample_log_count": len(raw_logs),
+            "sample_window": "all-time",
+            "context_truncated": context_truncated
+        }
     except Exception as e:
         helper.log_error(f"Failed to fetch rare logs: {str(e)}")
         return None
@@ -162,6 +169,10 @@ def collect_events(helper, ew):
     hunt_session_id = str(uuid.uuid4())
     helper.log_debug(f"Generated new Session ID: {hunt_session_id}")
 
+    source_index = None
+    source_origin = None
+    sample_meta = {}
+
     try:
         # Acquire Splunk Service Session
         session_key = getattr(helper, 'session_key', None) or getattr(helper._input_definition, 'metadata', {}).get('session_key')
@@ -176,8 +187,12 @@ def collect_events(helper, ew):
         base_url = helper.get_global_setting("base_url")
         model_name = helper.get_global_setting("model_name")
         
-        # Source Index: Used to pull raw anomalous logs
-        source_index = helper.get_output_index() or "main"
+        # Source Index: where raw logs are sampled from
+        configured_source_index = helper.get_output_index()
+        source_index = configured_source_index or "main"
+        source_origin = "configured" if configured_source_index else "default"
+        if not configured_source_index:
+            helper.log_warning("Source Index is not configured for this input stanza; falling back to 'main'.")
         # Target Index: Used to store AI reports for the dashboard
         target_index = helper.get_arg("target_index") or "peaklog"
 
@@ -187,10 +202,19 @@ def collect_events(helper, ew):
         # ==========================================
         # PHASE 1: PREPARE (Blueprint Generation)
         # ==========================================
-        rare_logs_payload = fetch_rare_logs(helper, service, source_index)
-        if not rare_logs_payload:
+        sample_meta = fetch_rare_logs(helper, service, source_index)
+        if not sample_meta:
             helper.log_info("No anomalous logs found to analyze. Terminating cycle early.")
             return
+        rare_logs_payload = sample_meta["payload"]
+
+        source_meta = {
+            "source_index": source_index,
+            "source_origin": source_origin,
+            "sample_log_count": sample_meta["sample_log_count"],
+            "sample_window": sample_meta["sample_window"],
+            "context_truncated": sample_meta["context_truncated"],
+        }
 
         sys_prompt_prepare = "You are a Senior Threat Hunter. You MUST reply in JSON format. Be extremely concise. No pleasantries. Schema: 'analysis' (string), 'hypotheses' (array). Each hypothesis MUST have 'ABLE' (must be a nested JSON object with keys: Actor, Behavior, Location, Evidence), 'spl_round_1_validation', and 'spl_round_2_drilldown'."
         
@@ -206,7 +230,7 @@ def collect_events(helper, ew):
         ew.write_event(helper.new_event(
             source=helper.get_input_type(), index=target_index, sourcetype="_json",
             time=time.time(), 
-            data=json.dumps({"session_id": hunt_session_id, "event_type": "PEAK_Plan", "timestamp": round(time.time(), 3), "content": ai_hunting_plan}, ensure_ascii=False)
+            data=json.dumps({**source_meta, "session_id": hunt_session_id, "event_type": "PEAK_Plan", "timestamp": round(time.time(), 3), "content": ai_hunting_plan}, ensure_ascii=False)
         ))
         helper.log_debug("Successfully wrote PEAK_Plan to Splunk.")
 
@@ -242,7 +266,7 @@ def collect_events(helper, ew):
         ew.write_event(helper.new_event(
             source=helper.get_input_type(), index=target_index, sourcetype="_json",
             time=time.time(), 
-            data=json.dumps({"session_id": hunt_session_id, "event_type": "PEAK_Evidence", "timestamp": round(time.time(), 3), "content": all_hunt_evidence}, ensure_ascii=False)
+            data=json.dumps({**source_meta, "session_id": hunt_session_id, "event_type": "PEAK_Evidence", "timestamp": round(time.time(), 3), "content": all_hunt_evidence}, ensure_ascii=False)
         ))
         helper.log_debug("Successfully wrote PEAK_Evidence to Splunk.")
 
@@ -265,7 +289,7 @@ def collect_events(helper, ew):
         ew.write_event(helper.new_event(
             source=helper.get_input_type(), index=target_index, sourcetype="_json",
             time=time.time(), 
-            data=json.dumps({"session_id": hunt_session_id, "event_type": "PEAK_Final_Report", "timestamp": round(time.time(), 3), "total_tokens_used": prep_tokens + act_tokens, "content": final_report}, ensure_ascii=False)
+            data=json.dumps({**source_meta, "session_id": hunt_session_id, "event_type": "PEAK_Final_Report", "timestamp": round(time.time(), 3), "total_tokens_used": prep_tokens + act_tokens, "content": final_report}, ensure_ascii=False)
         ))
         helper.log_debug("Successfully wrote PEAK_Final_Report to Splunk.")
 
@@ -286,6 +310,8 @@ def collect_events(helper, ew):
                     "session_id": hunt_session_id, 
                     "event_type": "PEAK_Error", 
                     "timestamp": round(time.time(), 3), 
+                    "source_index": source_index,
+                    "source_origin": source_origin,
                     "error_message": error_msg,
                     "agent_status": "CRITICAL_FAILURE"
                 }, ensure_ascii=False)
