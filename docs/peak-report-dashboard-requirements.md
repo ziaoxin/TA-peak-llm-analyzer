@@ -115,7 +115,7 @@ inputs stanza(target_index)
   2. 生成的两轮 SPL 均以 `search index=aws_cloudtrail` 开头（可用 `PEAK_Evidence` 中记录的实际 SPL 验证，见 R3）。
   3. 不填该字段时回落 `main`，`source_origin=default`，且日志中有 WARNING 提示。
   4. 源日志超过 6000 字符被截断时，`context_truncated=true` 可被检索到；`sample_log_count` 为截断前命中条数。
-- **已实现状态**：代码已合入工作区（4 文件），桩化冒烟覆盖 4 条路径（正常+截断、回落默认、LLM 异常、无源日志）全部通过；待真机 Splunk 验收。
+- **已实现状态**：未实现。实施口径已锁定（复用 `index`、手改 `get_scheme`、`builder_build` 置 1 留痕），待排期开发；验收需真机 Splunk 覆盖正常+截断、回落默认、LLM 异常、无源日志四条路径。
 
 ### R2【P0】Dashboard 索引参数化与空态提示
 
@@ -185,4 +185,4 @@ inputs stanza(target_index)
 | AOB 生成文件 | `peak_hunter_task.py` 标注"不得手改"；R1 已获准手改，`builder_build` 由 0 升为 1 并在 `default/addon_builder.conf` 留痕，AOB 重导出后需重新应用该补丁 |
 | **Target Index 默认值不一致（R2 前置问题）** | UI 的 "Target Index" `defaultValue` 为 `main`（`globalConfig.json` L223-L226），REST 模型默认 `peaklog`，代码回落 `peaklog`，Dashboard 又硬编码 `index=peaklog`。用户按 UI 默认保存时战报会写进 `main`、Dashboard 全空。R2 需把三方默认值统一，否则"索引参数化"验收不成立 |
 
-**Q1（已决）**：`bin/peak_hunter_task.py` 属 AOB 生成文件，团队已确认允许手改并记录 `builder_build`。实现上复用既有 `index` 参数（UI 标签 Source Index），未新增 `source_index`，`builder_build` 已由 0 置为 1 并附注释留痕。风险：用 Add-on Builder 重新构建回写时会覆盖该声明，需重新打补丁。
+**Q1（已决）**：`bin/peak_hunter_task.py` 属 AOB 生成文件，团队已确认允许手改并记录 `builder_build`。实现上复用既有 `index` 参数（UI 标签 Source Index），不新增 `source_index`；`builder_build` 实施时由 0 置为 1 并附注释留痕。风险：用 Add-on Builder 重新构建回写时会覆盖该声明，需重新打补丁。
